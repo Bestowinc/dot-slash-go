@@ -161,7 +161,8 @@ redact_url() {
 # Writing to a file is also what makes --retry safe: curl truncates the -o file
 # before each retry, but it cannot take back what it already wrote to stdout.
 #
-# Extra arguments after $dest are passed to curl, for headers.
+# Extra arguments after $dest are passed to curl, for headers. TLS is verified
+# unless the caller passes -k; never pass it alongside a credential.
 download_dep() {
   local url="$1"
   local dest="$2"
@@ -171,7 +172,7 @@ download_dep() {
 
   # Body to $dest, final status to stdout. -s is deliberately omitted so the
   # progress meter still reaches the log as before.
-  if ! status="$(curl -SLk "${CURL_NET_OPTS[@]}" -w '%{http_code}' -o "$dest" "$@" "$url")"; then
+  if ! status="$(curl -SL "${CURL_NET_OPTS[@]}" -w '%{http_code}' -o "$dest" "$@" "$url")"; then
     error "download failed for ${shown_url} (curl exited non-zero)"
     return 1
   fi
@@ -201,7 +202,8 @@ get_dep() {
   if [[ $url =~ ^github://.+$ ]]; then
     download_github "$url" "$archive" || rc=$?
   else
-    download_dep "$url" "$archive" || rc=$?
+    # -k keeps the existing behavior for plain urls, which send no token.
+    download_dep "$url" "$archive" -k || rc=$?
   fi
   if [[ $rc -ne 0 ]]; then
     rm -f "$archive"
@@ -209,8 +211,9 @@ get_dep() {
   fi
 
   if [[ ! "${url}" =~ "tar" ]]; then
-    # Some GitHub release files are not wrapped by an archive, like SOPS
-    { mv "$archive" "$BIN_DIR/$name" && chmod u+x "$BIN_DIR/$name"; } || rc=$?
+    # Some GitHub release files are not wrapped by an archive, like SOPS.
+    # mktemp creates files 0600, so set the mode outright.
+    { mv "$archive" "$BIN_DIR/$name" && chmod 0755 "$BIN_DIR/$name"; } || rc=$?
     rm -f "$archive"
     return $rc
   fi
