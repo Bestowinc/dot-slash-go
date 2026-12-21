@@ -1,5 +1,9 @@
 #!/usr/bin/env bash
 
+# Vendored: repos that use dot-slash-go copy this file in with `./go core vendor` and
+# overwrite it on every `./go core update`. Change it in Bestowinc/dot-slash-go, then
+# run `./go core update` in the consuming repo; an edit made to a vendored copy is lost.
+
 ROOT_DIR="${ROOT_DIR:-$(git rev-parse --show-toplevel)}"
 DEP_FILE=${DEP_FILE:-"$ROOT_DIR/.go/.dep"}
 BIN_DIR=${BIN_DIR:-"$ROOT_DIR/.go/.bin"}
