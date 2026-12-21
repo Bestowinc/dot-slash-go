@@ -137,6 +137,16 @@ read_manifest() {
   echo "${found:-}"
 }
 
+# redact_url drops userinfo and the query string, either of which can hold a
+# credential once read_manifest has expanded the url, so a url is safe to log.
+redact_url() {
+  local url="${1%%[?#]*}"
+  if [[ $url =~ ^([A-Za-z][A-Za-z0-9+.-]*://)[^/@]*@(.*)$ ]]; then
+    url="${BASH_REMATCH[1]}${BASH_REMATCH[2]}"
+  fi
+  echo "$url"
+}
+
 # download_dep fetches a url to a file, reporting the HTTP status and response
 # body when the server returns an error.
 #
@@ -147,20 +157,27 @@ read_manifest() {
 # "gzip: stdin: not in gzip format", with the status and the server's message
 # both discarded. `--fail` alone does not fix that: it suppresses the body, and
 # without pipefail tar's status still wins.
+#
+# Writing to a file is also what makes --retry safe: curl truncates the -o file
+# before each retry, but it cannot take back what it already wrote to stdout.
+#
+# Extra arguments after $dest are passed to curl, for headers.
 download_dep() {
   local url="$1"
   local dest="$2"
-  local status
+  shift 2
+  local status shown_url
+  shown_url="$(redact_url "$url")"
 
   # Body to $dest, final status to stdout. -s is deliberately omitted so the
   # progress meter still reaches the log as before.
-  if ! status="$(curl -SLk "${CURL_NET_OPTS[@]}" -w '%{http_code}' -o "$dest" "$url")"; then
-    error "download failed for ${url} (curl exited non-zero)"
+  if ! status="$(curl -SLk "${CURL_NET_OPTS[@]}" -w '%{http_code}' -o "$dest" "$@" "$url")"; then
+    error "download failed for ${shown_url} (curl exited non-zero)"
     return 1
   fi
 
   if [[ "$status" -ge 400 ]]; then
-    error "download failed for ${url} (HTTP ${status})"
+    error "download failed for ${shown_url} (HTTP ${status})"
     error "first 500 bytes of the response body:"
     head -c 500 "$dest" >&2
     echo >&2
@@ -176,30 +193,29 @@ get_dep() {
   local dir_nesting="${tar_path//[^\/]/}"
   # count the number of directories to strip by amount of forward slashes
   local strip_count=${#dir_nesting}
-  local archive rc
+  local archive rc=0
 
-  if [[ $url =~ ^github://.+$ ]]; then
-    # GitHub releases. Still piped: download_github carries its own auth and
-    # error handling, and is out of scope here.
-    download_github "$url" | tar xvz --strip-components "$strip_count" -C "$BIN_DIR" "$tar_path"
-    return $?
-  fi
-
+  # Each command that can fail is guarded with `|| rc=$?`, so the temp file is
+  # removed even when the caller runs under `set -e`.
   archive="$(mktemp)"
-  if ! download_dep "$url" "$archive"; then
+  if [[ $url =~ ^github://.+$ ]]; then
+    download_github "$url" "$archive" || rc=$?
+  else
+    download_dep "$url" "$archive" || rc=$?
+  fi
+  if [[ $rc -ne 0 ]]; then
     rm -f "$archive"
-    return 1
+    return $rc
   fi
 
   if [[ ! "${url}" =~ "tar" ]]; then
     # Some GitHub release files are not wrapped by an archive, like SOPS
-    mv "$archive" "$BIN_DIR/$name"
-    chmod u+x "$BIN_DIR/$name"
-    return 0
+    { mv "$archive" "$BIN_DIR/$name" && chmod u+x "$BIN_DIR/$name"; } || rc=$?
+    rm -f "$archive"
+    return $rc
   fi
 
-  tar xvz --strip-components "$strip_count" -C "$BIN_DIR" "$tar_path" <"$archive"
-  rc=$?
+  tar xvz --strip-components "$strip_count" -C "$BIN_DIR" "$tar_path" <"$archive" || rc=$?
   rm -f "$archive"
   return $rc
 }
@@ -254,38 +270,42 @@ function github_token() {
   echo "${GITHUB_OAUTH_TOKEN:-${GITHUB_TOKEN:-}}"
 }
 
-function gh_curl() {
-
-  curl "${CURL_NET_OPTS[@]}" -H "Authorization: token $(github_token)" \
-    -H "Accept: application/vnd.github.v3.raw" \
-    "$@"
-}
-
+# download_github fetches the asset a github://owner/repo/tag/file url names to
+# $dest. Both requests go through download_dep, so a retried 5xx cannot leave an
+# error body ahead of the JSON or the archive.
 function download_github() {
   local url="$1"
-
-  regex="github:\/\/([^\/]+\/[^\/]+)\/([^\/]+)\/([^\/]+)"
+  local dest="$2"
+  local regex="github:\/\/([^\/]+\/[^\/]+)\/([^\/]+)\/([^\/]+)"
+  local repo tag file release asset_id rc=0
+  local auth=(-H "Authorization: token $(github_token)")
 
   if [[ $url =~ $regex ]]; then
     repo="${BASH_REMATCH[1]}"
     tag="${BASH_REMATCH[2]}"
     file="${BASH_REMATCH[3]}"
   else
-    echo "$url is not a github repo url"
+    error "$url is not a github repo url"
+    return 1
   fi
 
   # Look the release up by tag: the /releases list is paginated (30 per page), so
   # scanning it misses any pinned version older than the 30 most recent releases.
-  local release
-  release=$(gh_curl -s "https://api.github.com/repos/$repo/releases/tags/$tag")
-
-  asset_id=$(echo "$release" | jq -r --arg file "$file" '(.assets // []) | map(select(.name == $file))[0].id // empty')
+  release="$(mktemp)"
+  download_dep "https://api.github.com/repos/$repo/releases/tags/$tag" "$release" -s "${auth[@]}" \
+    -H "Accept: application/vnd.github+json" || rc=$?
+  if [[ $rc -eq 0 ]]; then
+    asset_id=$(jq -r --arg file "$file" '(.assets // []) | map(select(.name == $file))[0].id // empty' <"$release") || rc=$?
+  fi
+  rm -f "$release"
+  if [[ $rc -ne 0 ]]; then
+    return $rc
+  fi
   if [ -z "$asset_id" ]; then
-    # stdout is piped into tar, so errors go to stderr
-    echo "ERROR: $file not found in $repo release $tag: $(echo "$release" | jq -r '.message // empty')" >&2
-    exit 1
+    error "$file not found in $repo release $tag"
+    return 1
   fi
 
-  curl -SLk "${CURL_NET_OPTS[@]}" -H "Authorization: token $(github_token)" -H 'Accept:application/octet-stream' \
-    "https://api.github.com/repos/$repo/releases/assets/$asset_id"
+  download_dep "https://api.github.com/repos/$repo/releases/assets/$asset_id" "$dest" "${auth[@]}" \
+    -H 'Accept: application/octet-stream'
 }
