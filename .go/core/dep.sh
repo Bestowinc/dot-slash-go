@@ -6,6 +6,13 @@ BIN_DIR=${BIN_DIR:-"$ROOT_DIR/.go/.bin"}
 PATH=$BIN_DIR:$PATH
 ARCH=$(uname -m)
 
+# Network options for every download. curl's default connect timeout, which covers the
+# TLS handshake, is 300s, so one stalled handshake hung an install for five minutes.
+# --retry retries timeouts and transient HTTP errors (408, 429, 5xx).
+CURL_CONNECT_TIMEOUT=${CURL_CONNECT_TIMEOUT:-20}
+CURL_RETRIES=${CURL_RETRIES:-3}
+CURL_NET_OPTS=(--connect-timeout "$CURL_CONNECT_TIMEOUT" --retry "$CURL_RETRIES")
+
 # shellcheck source=.go/core/utils.sh
 source "$(dirname "${BASH_SOURCE[0]}")/utils.sh"
 
@@ -143,7 +150,7 @@ download_dep() {
 
   # Body to $dest, final status to stdout. -s is deliberately omitted so the
   # progress meter still reaches the log as before.
-  if ! status="$(curl -SLk -w '%{http_code}' -o "$dest" "$url")"; then
+  if ! status="$(curl -SLk "${CURL_NET_OPTS[@]}" -w '%{http_code}' -o "$dest" "$url")"; then
     error "download failed for ${url} (curl exited non-zero)"
     return 1
   fi
@@ -245,7 +252,7 @@ function github_token() {
 
 function gh_curl() {
 
-  curl -H "Authorization: token $(github_token)" \
+  curl "${CURL_NET_OPTS[@]}" -H "Authorization: token $(github_token)" \
     -H "Accept: application/vnd.github.v3.raw" \
     "$@"
 }
@@ -275,6 +282,6 @@ function download_github() {
     exit 1
   fi
 
-  curl -SLk -H "Authorization: token $(github_token)" -H 'Accept:application/octet-stream' \
+  curl -SLk "${CURL_NET_OPTS[@]}" -H "Authorization: token $(github_token)" -H 'Accept:application/octet-stream' \
     "https://api.github.com/repos/$repo/releases/assets/$asset_id"
 }
