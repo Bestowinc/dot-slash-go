@@ -126,6 +126,37 @@ read_manifest() {
   echo "${found:-}"
 }
 
+# download_dep fetches a url to a file, reporting the HTTP status and response
+# body when the server returns an error.
+#
+# Downloading to a file rather than piping curl straight into tar is what makes
+# a failed download legible. Plain `curl` exits 0 on a 4xx/5xx and writes the
+# error body to stdout, and in a pipeline it is tar's status that survives — so
+# an HTTP error reached tar as if it were an archive and surfaced as
+# "gzip: stdin: not in gzip format", with the status and the server's message
+# both discarded. `--fail` alone does not fix that: it suppresses the body, and
+# without pipefail tar's status still wins.
+download_dep() {
+  local url="$1"
+  local dest="$2"
+  local status
+
+  # Body to $dest, final status to stdout. -s is deliberately omitted so the
+  # progress meter still reaches the log as before.
+  if ! status="$(curl -SLk -w '%{http_code}' -o "$dest" "$url")"; then
+    error "download failed for ${url} (curl exited non-zero)"
+    return 1
+  fi
+
+  if [[ "$status" -ge 400 ]]; then
+    error "download failed for ${url} (HTTP ${status})"
+    error "first 500 bytes of the response body:"
+    head -c 500 "$dest" >&2
+    echo >&2
+    return 1
+  fi
+}
+
 # get_det curls a tar.gz url and untars the result to $BIN_DIR
 get_dep() {
   local name="$1"
@@ -134,18 +165,32 @@ get_dep() {
   local dir_nesting="${tar_path//[^\/]/}"
   # count the number of directories to strip by amount of forward slashes
   local strip_count=${#dir_nesting}
+  local archive rc
+
+  if [[ $url =~ ^github://.+$ ]]; then
+    # GitHub releases. Still piped: download_github carries its own auth and
+    # error handling, and is out of scope here.
+    download_github "$url" | tar xvz --strip-components "$strip_count" -C "$BIN_DIR" "$tar_path"
+    return $?
+  fi
+
+  archive="$(mktemp)"
+  if ! download_dep "$url" "$archive"; then
+    rm -f "$archive"
+    return 1
+  fi
 
   if [[ ! "${url}" =~ "tar" ]]; then
     # Some GitHub release files are not wrapped by an archive, like SOPS
-    curl -SLk "${url}" >"$tar_path"
-    mv "$tar_path" "$BIN_DIR/$name"
+    mv "$archive" "$BIN_DIR/$name"
     chmod u+x "$BIN_DIR/$name"
-  elif [[ $url =~ ^github://.+$ ]]; then
-    # GitHub releases
-    download_github "$url" | tar xvz --strip-components "$strip_count" -C "$BIN_DIR" "$tar_path"
-  else
-    curl -SLk "${url}" | tar xvz --strip-components "$strip_count" -C "$BIN_DIR" "$tar_path"
+    return 0
   fi
+
+  tar xvz --strip-components "$strip_count" -C "$BIN_DIR" "$tar_path" <"$archive"
+  rc=$?
+  rm -f "$archive"
+  return $rc
 }
 
 # version invites a tool's '--version' subcommand to return a string's stdout and stderr output to look
@@ -192,9 +237,15 @@ verify_path() {
   fi
 }
 
+# github_token prefers GITHUB_OAUTH_TOKEN and falls back to GITHUB_TOKEN, the name
+# CI and most shell setups (`export GITHUB_TOKEN=$(gh auth token)`) already use.
+function github_token() {
+  echo "${GITHUB_OAUTH_TOKEN:-${GITHUB_TOKEN:-}}"
+}
+
 function gh_curl() {
 
-  curl -H "Authorization: token $GITHUB_OAUTH_TOKEN" \
+  curl -H "Authorization: token $(github_token)" \
     -H "Accept: application/vnd.github.v3.raw" \
     "$@"
 }
@@ -212,14 +263,18 @@ function download_github() {
     echo "$url is not a github repo url"
   fi
 
-  parser=". | map(select(.tag_name == \"$tag\"))[0].assets | map(select(.name == \"$file\"))[0].id"
+  # Look the release up by tag: the /releases list is paginated (30 per page), so
+  # scanning it misses any pinned version older than the 30 most recent releases.
+  local release
+  release=$(gh_curl -s "https://api.github.com/repos/$repo/releases/tags/$tag")
 
-  asset_id=$(gh_curl -s "https://api.github.com/repos/$repo/releases" | jq "$parser")
-  if [ "$asset_id" = "null" ]; then
-    echo "ERROR: version not found $tag"
+  asset_id=$(echo "$release" | jq -r --arg file "$file" '(.assets // []) | map(select(.name == $file))[0].id // empty')
+  if [ -z "$asset_id" ]; then
+    # stdout is piped into tar, so errors go to stderr
+    echo "ERROR: $file not found in $repo release $tag: $(echo "$release" | jq -r '.message // empty')" >&2
     exit 1
   fi
 
-  curl -SLk -H "Authorization: token $GITHUB_OAUTH_TOKEN" -H 'Accept:application/octet-stream' \
+  curl -SLk -H "Authorization: token $(github_token)" -H 'Accept:application/octet-stream' \
     "https://api.github.com/repos/$repo/releases/assets/$asset_id"
 }
